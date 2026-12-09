@@ -29,6 +29,7 @@ test("session list reads summaries, filters, and sorts", async () => {
     const all = await listGrokSessions(home, {});
     assert.equal(all.length, 2);
     assert.equal(all[0]?.title, "Newer title");
+    assert.deepEqual(await listGrokSessions(home, { limit: 1 }), all.slice(0, 1));
     assert.equal(readPersistence(all[0]?.persistence.data)?.sessionId, "aaa");
     const filtered = await listGrokSessions(home, { cwd: "/work/a", query: "first" });
     assert.equal(filtered.length, 1);

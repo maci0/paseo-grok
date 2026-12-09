@@ -65,29 +65,54 @@ export async function listGrokSessions(
   home: string,
   query: SessionQuery,
 ): Promise<ProviderSessionSummary[]> {
+  const limit = Math.min(query.limit ?? LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT);
+  if (Math.trunc(limit) === 0 || Number.isNaN(limit)) return [];
   const root = join(home, "sessions");
   const groups = await readdir(root, { withFileTypes: true }).catch(() => []);
+  const needle = query.query?.trim().toLowerCase();
   const rows: ProviderSessionSummary[] = [];
+  const capacity = limit < 0 ? Infinity : Math.trunc(limit);
+  const candidates: Promise<ProviderSessionSummary | null>[] = [];
+
+  async function collect() {
+    for (const row of await Promise.all(candidates)) {
+      if (!row || (query.cwd && row.cwd !== query.cwd)) continue;
+      if (needle) {
+        const sessionId = readPersistence(row.persistence.data)?.sessionId ?? "";
+        const haystack = `${row.title ?? ""} ${row.description ?? ""} ${sessionId} ${row.cwd}`.toLowerCase();
+        if (!haystack.includes(needle)) continue;
+      }
+      if (limit < 0) {
+        rows.push(row);
+        continue;
+      }
+      const date = row.updatedAt ?? "";
+      if (rows.length === capacity && date.localeCompare(rows[rows.length - 1]?.updatedAt ?? "") <= 0) continue;
+      let start = 0;
+      let end = rows.length;
+      while (start < end) {
+        const middle = start + Math.floor((end - start) / 2);
+        if (date.localeCompare(rows[middle]?.updatedAt ?? "") > 0) end = middle;
+        else start = middle + 1;
+      }
+      rows.splice(start, 0, row);
+      if (rows.length > capacity) rows.pop();
+    }
+    candidates.length = 0;
+  }
+
   for (const group of groups) {
     if (!group.isDirectory()) continue;
     const sessions = await readdir(join(root, group.name), { withFileTypes: true }).catch(() => []);
     for (const session of sessions) {
       if (!session.isDirectory()) continue;
-      const row = await readSummary(join(root, group.name, session.name, "summary.json"));
-      if (row) rows.push(row);
+      candidates.push(readSummary(join(root, group.name, session.name, "summary.json")));
+      if (candidates.length === 16) await collect();
     }
   }
-  const needle = query.query?.trim().toLowerCase();
-  const filtered = rows.filter((row) => {
-    if (query.cwd && row.cwd !== query.cwd) return false;
-    if (!needle) return true;
-    const sessionId = readPersistence(row.persistence.data)?.sessionId ?? "";
-    const haystack = `${row.title ?? ""} ${row.description ?? ""} ${sessionId} ${row.cwd}`.toLowerCase();
-    return haystack.includes(needle);
-  });
-  filtered.sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""));
-  const limit = Math.min(query.limit ?? LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT);
-  return filtered.slice(0, limit);
+  if (candidates.length) await collect();
+  if (limit < 0) rows.sort((left, right) => (right.updatedAt ?? "").localeCompare(left.updatedAt ?? ""));
+  return rows.slice(0, limit);
 }
 
 async function readSummary(path: string): Promise<ProviderSessionSummary | null> {
@@ -97,8 +122,8 @@ async function readSummary(path: string): Promise<ProviderSessionSummary | null>
   } catch {
     return null;
   }
-  const sessionId = parsed.info?.id;
-  const cwd = parsed.info?.cwd;
+  const sessionId = parsed?.info?.id;
+  const cwd = parsed?.info?.cwd;
   if (typeof sessionId !== "string" || typeof cwd !== "string") return null;
   const title = text(parsed.generated_title) || text(parsed.session_summary) || sessionId;
   const description = descriptionFor(parsed, title);
