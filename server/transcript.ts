@@ -101,59 +101,69 @@ export class Transcript {
   }
 }
 
+const CONVERSATION_MARKERS = Array.from(CONVERSATION_UPDATES, (kind) => `"sessionUpdate":"${kind}"`);
+
+class ReplayTail {
+  private readonly lines: string[] = [];
+  private count = 0;
+  private readonly capacity: number;
+
+  constructor(private readonly limit = MAX_REPLAY_UPDATES) {
+    this.capacity = Number.isNaN(limit) ? Infinity : Math.max(0, Math.floor(limit));
+  }
+
+  push(line: string): void {
+    for (const marker of CONVERSATION_MARKERS) {
+      if (!line.includes(marker)) continue;
+      if (this.capacity > 0) this.lines[this.count % this.capacity] = line;
+      this.count++;
+      return;
+    }
+  }
+
+  replay(): ProviderTimelineItem[] {
+    const transcript = new Transcript();
+    const items: ProviderTimelineItem[] = [];
+    if (this.count > this.capacity) {
+      items.push({
+        id: "replay-truncated",
+        type: "notification",
+        level: "info",
+        message: `Showing the last ${this.limit} Grok updates. The Grok session still has the full history.`,
+      });
+    }
+    for (let index = this.count - this.lines.length; index < this.count; index++) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(this.lines[index % this.capacity]!);
+      } catch {
+        continue;
+      }
+      const update = updateFromLine(parsed);
+      if (update) items.push(...transcript.push(update));
+    }
+    return items;
+  }
+}
+
 export function replayLines(lines: readonly string[], limit = MAX_REPLAY_UPDATES): ProviderTimelineItem[] {
-  const kept: string[] = [];
-  let dropped = 0;
-  for (const line of lines) {
-    if (!line.trim() || !isConversationLine(line)) continue;
-    kept.push(line);
-    if (kept.length > limit) {
-      kept.shift();
-      dropped += 1;
-    }
-  }
-  const transcript = new Transcript();
-  const items: ProviderTimelineItem[] = [];
-  if (dropped > 0) {
-    items.push({
-      id: "replay-truncated",
-      type: "notification",
-      level: "info",
-      message: `Showing the last ${limit} Grok updates. The Grok session still has the full history.`,
-    });
-  }
-  for (const line of kept) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const update = updateFromLine(parsed);
-    if (update) items.push(...transcript.push(update));
-  }
-  return items;
+  const tail = new ReplayTail(limit);
+  for (const line of lines) tail.push(line);
+  return tail.replay();
 }
 
 export async function replayFile(path: string): Promise<ProviderTimelineItem[]> {
-  const lines: string[] = [];
+  const tail = new ReplayTail();
   try {
     const stream = createReadStream(path, "utf8");
     const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    for await (const line of reader) lines.push(line);
+    for await (const line of reader) tail.push(line);
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
     if (code === "ENOENT") return [];
     throw error;
   }
-  return replayLines(lines);
-}
-
-function isConversationLine(line: string): boolean {
-  for (const kind of CONVERSATION_UPDATES) {
-    if (line.includes(`"sessionUpdate":"${kind}"`)) return true;
-  }
-  return false;
+  return tail.replay();
 }
 
 function updateFromLine(parsed: unknown): unknown {

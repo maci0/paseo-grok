@@ -71,6 +71,17 @@ test("replay keeps user text, shell calls, and the tail", () => {
   assert.equal(tail.at(-1)?.type, "user_message");
 });
 
+test("replay returns the final wrapped tail in chronological order", () => {
+  const lines = Array.from({ length: 8 }, (_, index) =>
+    update("agent_message_chunk", { messageId: String(index), content: { text: String(index) } }),
+  );
+  const items = replayLines(lines, 3);
+  assert.equal(items[0]?.type, "notification");
+  assert.deepEqual(items.slice(1).map((item) => item.type === "assistant_message" && item.text), [
+    "5", "6", "7",
+  ]);
+});
+
 test("permission selection follows the answer", () => {
   const view = permissionView(
     {
