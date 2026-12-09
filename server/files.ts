@@ -5,11 +5,10 @@ import { READ_TEXT_LIMIT } from "./constants";
 
 export async function readTextFile(path: string, line?: number, limit?: number): Promise<string> {
   const start = Math.max(0, (line ?? 1) - 1);
-  const stream = () => createReadStream(path, { encoding: "utf8" });
-  const chunks: string[] = [];
   if (line === undefined && limit === undefined) {
+    const chunks: string[] = [];
     let remaining = READ_TEXT_LIMIT;
-    for await (const chunk of stream() as AsyncIterable<string>) {
+    for await (const chunk of createReadStream(path, { encoding: "utf8" }) as AsyncIterable<string>) {
       if (chunk.length > remaining) {
         chunks.push(chunk.slice(0, remaining), "\n[truncated]");
         return chunks.join("");
@@ -26,29 +25,30 @@ export async function readTextFile(path: string, line?: number, limit?: number):
     return lines.slice(start, limit === undefined ? lines.length : start + limit).join("\n");
   }
 
+  const chunks: Buffer[] = [];
   let skip = start;
   let take = limit ?? Infinity;
-  for await (const chunk of stream() as AsyncIterable<string>) {
+  for await (const chunk of createReadStream(path, { highWaterMark: 256 * 1024 }) as AsyncIterable<Buffer>) {
     if (take === 0) return "";
     let offset = 0;
     while (skip > 0) {
-      const newline = chunk.indexOf("\n", offset);
+      const newline = chunk.indexOf(10, offset);
       if (newline === -1) break;
       offset = newline + 1;
       skip--;
     }
     if (skip > 0) continue;
     if (take !== Infinity) {
-      for (let newline = chunk.indexOf("\n", offset); newline !== -1; newline = chunk.indexOf("\n", newline + 1)) {
+      for (let newline = chunk.indexOf(10, offset); newline !== -1; newline = chunk.indexOf(10, newline + 1)) {
         if (--take === 0) {
-          chunks.push(chunk.slice(offset, newline));
-          return chunks.join("");
+          chunks.push(chunk.subarray(offset, newline));
+          return Buffer.concat(chunks).toString("utf8");
         }
       }
     }
-    chunks.push(chunk.slice(offset));
+    chunks.push(chunk.subarray(offset));
   }
-  return chunks.join("");
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export async function writeTextFile(path: string, content: string): Promise<void> {
