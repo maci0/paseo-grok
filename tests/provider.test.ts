@@ -159,6 +159,16 @@ test("readTextFile honors a line window", async () => {
   try {
     await writeFile(path, "a\nb\nc\n", "utf8");
     assert.equal(await readTextFile(path, 2, 1), "b");
+    assert.equal(await readTextFile(path, 3), "c\n");
+    assert.equal(await readTextFile(path, 4, 2), "");
+    assert.equal(await readTextFile(path, 2, 0), "");
+    const long = "界🟣".repeat(40_000);
+    await writeFile(path, `skip\r\n${long}\r\nfinal`);
+    assert.equal(await readTextFile(path, 2, 1), `${long}\r`);
+    assert.equal(await readTextFile(path, 2, 2), `${long}\r\nfinal`);
+    const full = "x".repeat(1_999_999) + "🟣";
+    await writeFile(path, full);
+    assert.equal(await readTextFile(path), full.slice(0, 2_000_000) + "\n[truncated]");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
