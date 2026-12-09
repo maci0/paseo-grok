@@ -10,7 +10,7 @@ import { permissionView } from "../server/permission";
 import { promptText } from "../server/prompt-text";
 import { listGrokSessions, readPersistence, sessionPersistence } from "../server/sessions";
 import { INTERJECT_METHOD, interjectParams, steerOutcome } from "../server/steer";
-import { replayLines } from "../server/transcript";
+import { replayFile, replayLines } from "../server/transcript";
 
 test("grok stdio args force a private agent", () => {
   assert.deepEqual(grokStdioArgs(["agent", "stdio"]), ["agent", "--no-leader", "stdio"]);
@@ -80,6 +80,27 @@ test("replay returns the final wrapped tail in chronological order", () => {
   assert.deepEqual(items.slice(1).map((item) => item.type === "assistant_message" && item.text), [
     "5", "6", "7",
   ]);
+});
+
+test("file replay matches line replay across blocks, CRLF, and an unterminated last row", async () => {
+  const home = await scratchDir("grok-replay-");
+  try {
+    const file = join(home, "history.jsonl");
+    const lines = Array.from({ length: 602 }, (_, index) =>
+      update("agent_message_chunk", {
+        messageId: String(index),
+        content: { text: index === 600 ? "界🟣".repeat(40_000) : String(index) },
+      }),
+    );
+    lines.splice(500, 0, "invalid json", "");
+    await writeFile(file, lines.join("\r\n"));
+    assert.deepEqual(await replayFile(file), replayLines(lines));
+    await writeFile(file, lines.slice(-2).join("\r"));
+    assert.deepEqual(await replayFile(file), replayLines(lines.slice(-2)));
+    assert.deepEqual(await replayFile(join(home, "absent.jsonl")), []);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
 test("permission selection follows the answer", () => {

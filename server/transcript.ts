@@ -1,5 +1,4 @@
-import { createReadStream } from "node:fs";
-import readline from "node:readline";
+import { open, type FileHandle } from "node:fs/promises";
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { CONVERSATION_UPDATES, MAX_REPLAY_UPDATES, TOOL_TEXT_LIMIT } from "./constants";
@@ -103,67 +102,98 @@ export class Transcript {
 
 const CONVERSATION_MARKERS = Array.from(CONVERSATION_UPDATES, (kind) => `"sessionUpdate":"${kind}"`);
 
-class ReplayTail {
-  private readonly lines: string[] = [];
-  private count = 0;
-  private readonly capacity: number;
+function isConversationLine(line: string): boolean {
+  return CONVERSATION_MARKERS.some((marker) => line.includes(marker));
+}
 
-  constructor(private readonly limit = MAX_REPLAY_UPDATES) {
-    this.capacity = Number.isNaN(limit) ? Infinity : Math.max(0, Math.floor(limit));
+function replayTail(lines: Iterable<string>, limit: number, truncated: boolean): ProviderTimelineItem[] {
+  const transcript = new Transcript();
+  const items: ProviderTimelineItem[] = [];
+  if (truncated) {
+    items.push({
+      id: "replay-truncated",
+      type: "notification",
+      level: "info",
+      message: `Showing the last ${limit} Grok updates. The Grok session still has the full history.`,
+    });
   }
-
-  push(line: string): void {
-    for (const marker of CONVERSATION_MARKERS) {
-      if (!line.includes(marker)) continue;
-      if (this.capacity > 0) this.lines[this.count % this.capacity] = line;
-      this.count++;
-      return;
+  for (const line of lines) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
     }
+    const update = updateFromLine(parsed);
+    if (update) items.push(...transcript.push(update));
   }
-
-  replay(): ProviderTimelineItem[] {
-    const transcript = new Transcript();
-    const items: ProviderTimelineItem[] = [];
-    if (this.count > this.capacity) {
-      items.push({
-        id: "replay-truncated",
-        type: "notification",
-        level: "info",
-        message: `Showing the last ${this.limit} Grok updates. The Grok session still has the full history.`,
-      });
-    }
-    for (let index = this.count - this.lines.length; index < this.count; index++) {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(this.lines[index % this.capacity]!);
-      } catch {
-        continue;
-      }
-      const update = updateFromLine(parsed);
-      if (update) items.push(...transcript.push(update));
-    }
-    return items;
-  }
+  return items;
 }
 
 export function replayLines(lines: readonly string[], limit = MAX_REPLAY_UPDATES): ProviderTimelineItem[] {
-  const tail = new ReplayTail(limit);
-  for (const line of lines) tail.push(line);
-  return tail.replay();
+  const capacity = Number.isNaN(limit) ? Infinity : Math.max(0, Math.floor(limit));
+  const tail: string[] = [];
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index]!;
+    if (!isConversationLine(line)) continue;
+    if (tail.length === capacity) return replayTail(tail.reverse(), limit, true);
+    tail.push(line);
+  }
+  return replayTail(tail.reverse(), limit, false);
+}
+
+const REPLAY_BLOCK_BYTES = 64 * 1024;
+
+async function readReplayTail(file: FileHandle): Promise<ProviderTimelineItem[]> {
+  const tail: string[] = [];
+  let parts: Buffer[] = [];
+  const finishLine = (head: Buffer): boolean => {
+    const line = (parts.length ? Buffer.concat([...parts, head].reverse()) : head).toString("utf8");
+    parts = [];
+    if (!isConversationLine(line)) return false;
+    if (tail.length === MAX_REPLAY_UPDATES) return true;
+    tail.push(line);
+    return false;
+  };
+
+  for (let end = (await file.stat()).size; end > 0; ) {
+    const start = Math.max(0, end - REPLAY_BLOCK_BYTES);
+    const buffer = Buffer.allocUnsafe(end - start);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length, start + length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    let lineEnd = length;
+    for (let index = length - 1; index >= 0; index--) {
+      if (buffer[index] !== 10 && buffer[index] !== 13) continue;
+      if (finishLine(buffer.subarray(index + 1, lineEnd))) {
+        return replayTail(tail.reverse(), MAX_REPLAY_UPDATES, true);
+      }
+      lineEnd = index;
+    }
+    if (lineEnd > 0) parts.push(buffer.subarray(0, lineEnd));
+    end = start;
+  }
+  const truncated = parts.length > 0 && finishLine(Buffer.alloc(0));
+  return replayTail(tail.reverse(), MAX_REPLAY_UPDATES, truncated);
 }
 
 export async function replayFile(path: string): Promise<ProviderTimelineItem[]> {
-  const tail = new ReplayTail();
+  let file: FileHandle;
   try {
-    const stream = createReadStream(path, "utf8");
-    const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    for await (const line of reader) tail.push(line);
+    file = await open(path, "r");
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
     if (code === "ENOENT") return [];
     throw error;
   }
-  return tail.replay();
+  try {
+    return await readReplayTail(file);
+  } finally {
+    await file.close();
+  }
 }
 
 function updateFromLine(parsed: unknown): unknown {
