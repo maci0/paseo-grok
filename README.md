@@ -1,4 +1,9 @@
-# grok
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="paseo-grok" width="370">
+  </picture>
+</h1>
 
 Paseo provider plugin that lists Grok Build sessions on disk and resumes them over ACP.
 
